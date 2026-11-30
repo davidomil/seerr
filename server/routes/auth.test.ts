@@ -19,6 +19,7 @@ import { User } from '@server/entity/User';
 import PreparedEmail from '@server/lib/email';
 import ImageProxy from '@server/lib/imageproxy';
 import { getSettings } from '@server/lib/settings';
+import { Permission, hasPermission } from '@server/lib/permissions';
 import { checkUser } from '@server/middleware/auth';
 import { setupTestDb } from '@server/test/db';
 import {
@@ -1456,6 +1457,98 @@ describe('OpenID Connect', () => {
         where: { provider: 'test', sub: unlinkedSub },
       });
       assert.strictEqual(linked, null);
+    });
+  });
+
+  describe('group-authorized first-login provisioning', () => {
+    beforeEach(() => {
+      const settings = getSettings();
+      settings.oidc.providers[0].newUserLogin = true;
+      settings.oidc.providers[0].requiredClaims = 'seerr_access';
+      settings.main.defaultPermissions = Permission.REQUEST;
+      settings.main.mediaServerType = MediaServerType.JELLYFIN;
+    });
+    afterEach(() => fetchMock.hardReset());
+
+    const claims = {
+      sub: '11111111-2222-4333-8444-555555555555',
+      email: 'new-requester@example.com',
+      preferred_username: 'new-requester',
+      groups: ['seerr-users', 'admins'],
+      seerr_access: true,
+    };
+
+    async function users() {
+      return getRepository(User).query('SELECT * FROM "user" ORDER BY id');
+    }
+
+    function sessionCookie(response: request.Response) {
+      const cookies = response.get('Set-Cookie');
+      assert.ok(cookies);
+      return cookies.map((cookie) => cookie.split(';')[0]).join('; ');
+    }
+
+    for (const access of [false, undefined, 'true', 1]) {
+      it(`does not create or link an ungranted identity (${String(access)})`, async () => {
+        const before = await users();
+        const incoming = { ...claims, seerr_access: access };
+        await setupFetchMock({ supportsPKCE: true, idTokenClaims: incoming, userinfoResponse: incoming });
+        const response = await performOidcCallback();
+        assert.equal(response.status, 403);
+        assert.equal(response.body.error, ApiErrorCode.Unauthorized);
+        assert.deepEqual(await users(), before);
+        assert.equal(await getRepository(LinkedAccount).count(), 0);
+      });
+    }
+
+    it('creates exactly one regular requester and logs out only that OIDC session', async () => {
+      const native = await authenticatedAgent('admin@seerr.dev', 'test1234');
+      const before = await users();
+      await setupFetchMock({ supportsPKCE: true, idTokenClaims: claims, userinfoResponse: claims });
+      const response = await performOidcCallback();
+      assert.equal(response.status, 204);
+      const cookie = sessionCookie(response);
+      const repo = getRepository(User);
+      const created = await repo.findOneOrFail({ where: { email: claims.email } });
+      assert.equal(created.permissions, Permission.REQUEST);
+      assert.equal(hasPermission(Permission.ADMIN, created.permissions), false);
+      assert.equal(created.userType, UserType.LOCAL);
+      assert.equal(created.username, claims.preferred_username);
+      assert.equal(created.jellyfinUserId ?? null, null);
+      assert.ok(created.id > Math.max(...before.map((user: { id: number }) => user.id)));
+      assert.equal(await repo.count(), before.length + 1);
+      const link = await getRepository(LinkedAccount).findOneOrFail({
+        relations: { user: true }, where: { provider: 'test', sub: claims.sub },
+      });
+      assert.equal(link.user.id, created.id);
+      const repeat = await performOidcCallback();
+      assert.equal(repeat.status, 204);
+      assert.equal(await repo.count(), before.length + 1);
+      assert.equal(await getRepository(LinkedAccount).count(), 1);
+      assert.equal((await request(app).get('/auth/me').set('Cookie', cookie)).body.id, created.id);
+      const deleteDevice = mock.method(axios, 'delete', async () => ({ status: 204 }));
+      try {
+        const logout = await request(app).post('/auth/logout').set('Cookie', cookie);
+        assert.equal(logout.status, 200);
+        assert.deepEqual(logout.body, { status: 'ok' });
+        assert.equal(deleteDevice.mock.callCount(), 0);
+        assert.equal((await request(app).get('/auth/me').set('Cookie', cookie)).status, 403);
+        assert.equal((await request(app).get('/auth/me').set('Cookie', sessionCookie(repeat))).status, 200);
+        assert.equal((await native.get('/auth/me')).status, 200);
+        assert.deepEqual((await users()).filter((user: { id: number }) => user.id !== created.id), before);
+      } finally {
+        deleteDevice.mock.restore();
+      }
+    });
+
+    it('does not adopt an existing native account when its email matches', async () => {
+      const before = await users();
+      const incoming = { ...claims, email: 'admin@seerr.dev' };
+      await setupFetchMock({ supportsPKCE: true, idTokenClaims: incoming, userinfoResponse: incoming });
+      const response = await performOidcCallback();
+      assert.equal(response.status, 403);
+      assert.deepEqual(await users(), before);
+      assert.equal(await getRepository(LinkedAccount).count(), 0);
     });
   });
 
